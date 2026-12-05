@@ -50,6 +50,7 @@
 #include <cstring>
 #include <functional>
 #include <iostream>
+#include <mutex>
 #include <queue>
 #include <sstream>
 #include <string>
@@ -141,18 +142,18 @@ static const int    TARGET_FPS        = 30;      /* 识别帧率上限 */
 static const int    SERIAL_BAUD       = 9600;    /* ★与串口助手一致，勿随意改 */
 static const bool   SERIAL_RAISE_DTR  = true;
 
-static const char*  CMD_LEFT     = "D";          /* 匀速左转 */
-static const char*  CMD_RIGHT    = "A";          /* 匀速右转 */
+static const char*  CMD_LEFT     = "D";          /* 匀速左转（实测 D = 左） */
+static const char*  CMD_RIGHT    = "A";          /* 匀速右转（实测 A = 右） */
 static const char*  CMD_STOP     = "P";          /* 炮台停止 */
 static const char*  CMD_FEED_ON  = "G";          /* 开始供弹 */
 static const char*  CMD_FEED_OFF = "J";          /* 停止供弹 */
 static const char*  CMD_FIRE_ON  = "F";          /* 摩擦轮满速 = 开始发射 */
 static const char*  CMD_FIRE_OFF = "H";          /* 摩擦轮停止 = 结束发射 */
 
-static const int    TURN_TO_RIGHT_MS   = 2000;   /* ① 先向右转 2 秒 */
-static const int    TURN_LEFT_LONG_MS  = 2800;   /* 识别为 left 时左转 2.8 秒 */
-static const int    TURN_LEFT_SHORT_MS = 1100;    /* 识别为 right 时左转 1.1 秒 */
-static const int    TURN_AFTER_QR_MS   = 1200;    /* ⑦ 扫完码向右转 1.2 秒 */
+static const int    TURN_TO_RIGHT_MS   = 800;    /* ① 先向右转 0.8 秒 */
+static const int    TURN_LEFT_LONG_MS  = 1233;   /* 识别为 left 时左转 1.233 秒 */
+static const int    TURN_LEFT_SHORT_MS = 333;    /* 识别为 right 时左转 0.333 秒 */
+static const int    TURN_AFTER_QR_MS   = 800;    /* ⑦ 扫完码向右转 0.8 秒 */
 
 static const int    FIRE_DURATION_MS = 20000;    /* 供弹 + 发射同时持续 20 秒 */
 
@@ -163,8 +164,20 @@ static const double MIN_PAPER_AREA    = 10000;
 static const double COLOR_DIFF_THRESH = 60.0;
 static const int    MIN_SHAPE_AREA    = 300;
 static const int    FRAME_CONFIRM     = 2;
+static const bool   SHAPE_DEBUG       = false;   /* true: 把拉正图/二值图存到 result/ 便于排查 */
 static const bool   DIR_INVERT        = false;   /* 相机镜像 / 炮管装反时改 true */
 static const bool   DIR_FINAL_INVERT  = true;    /* ★识别结束后 left/right 全部取反（含颜色规则之后） */
+
+/* 曝光参数（只在二维码扫描阶段生效；图案识别阶段保持摄像头自动曝光）
+   CAM_MANUAL_EXPOSURE  总开关：false = 什么都不动，交给摄像头自动曝光
+   CAM_EXPOSURE_PERCENT 手动曝光时间 = 自动曝光当时值的百分之多少（越小画面越暗）
+   CAM_EXPOSURE_MIN     手动曝光时间的下限，防止读到的自动值很小导致画面过暗
+   CAM_EXPOSURE_FALLBACK 读不到自动曝光值时使用的固定值
+   曝光时间单位是 0.1 毫秒：100 = 10 毫秒（约等于 1/100 秒），333 ≈ 一帧 30fps 的时间 */
+static const bool   CAM_MANUAL_EXPOSURE   = true;
+static const int    CAM_EXPOSURE_PERCENT  = 60;
+static const int    CAM_EXPOSURE_MIN      = 40;
+static const int    CAM_EXPOSURE_FALLBACK = 130;
 
 /* ============================ 通用工具 ============================ */
 static void sleepMs(int ms) { this_thread::sleep_for(chrono::milliseconds(ms)); }
@@ -176,6 +189,17 @@ static int64_t nowMs()
 }
 
 static void ensureResultDir() { ::mkdir("result", 0777); }   /* 已存在则忽略 */
+
+/* result 目录的绝对路径：日志里打印出来，免得存对了位置却找不到 */
+static string resultDirAbs()
+{
+    char buf[4096];
+    if (getcwd(buf, sizeof(buf))) return string(buf) + "/result";
+    return "result";
+}
+
+static vector<string> g_savedFiles;               /* 本次运行存过的所有图 */
+static string g_qrNote = "尚未进行";               /* 二维码阶段是怎么结束的，结束时打印 */
 
 static string resultPath(const char* prefix)
 {
@@ -194,8 +218,142 @@ static void saveImage(const Mat& img, const char* prefix, const char* desc)
 {
     if (img.empty()) { cout << "[存图] " << desc << " 为空，跳过" << endl; return; }
     string p = resultPath(prefix);
-    if (imwrite(p, img)) cout << "[存图] " << desc << " -> " << p << endl;
+    if (imwrite(p, img))
+    {
+        g_savedFiles.push_back(p);
+        cout << "[存图] " << desc << " -> " << resultDirAbs() << "/" << p.substr(7) << endl;
+    }
     else                 cout << "[存图] 保存失败: " << p << endl;
+}
+
+/* 流程结束时（正常或提前退出都算）报告：存图目录在哪、这次到底存了哪些 */
+static void printSaved(const char* why)
+{
+    cout << "   存图目录 : " << resultDirAbs() << endl;
+    if (!g_qrNote.empty()) cout << "   " << g_qrNote << endl;
+    if (why && *why) cout << "   说明     : " << why << endl;
+    if (g_savedFiles.empty())
+    {
+        cout << "   本次存图 : 无" << endl;
+    }
+    else
+    {
+        cout << "   本次存图 : 共 " << g_savedFiles.size() << " 张" << endl;
+        for (const auto& f : g_savedFiles) cout << "     - " << f << endl;
+    }
+}
+
+/* ============================ 卡死看门狗 ============================ */
+/* 程序"无响应"有两种可能：摄像头不再出画面（程序卡在等下一帧），或者某一步计算太慢。
+   光看屏幕分不出来，所以让主循环随时登记"我现在做到哪一步"，
+   另开一个线程盯着：超过 limitMs 没有任何登记，就在终端打印卡在哪一步、
+   把最后一帧存进 result/，然后退出（退出码 9），避免窗口一直僵着。 */
+static int64_t      g_progressMs = 0;      /* 最近一次登记的时刻 */
+static const char*  g_stage = "启动";       /* 当前在做什么：只指向字符串常量，线程间读写安全 */
+static Mat          g_guardImg;             /* 最后一帧（加锁保护），卡死时存它 */
+static std::mutex   g_guardMtx;
+
+/* 主循环每换一步就调用一次 */
+static void touchProgress(const char* stage)
+{
+    g_stage = stage;
+    g_progressMs = nowMs();
+}
+
+static void setGuardImg(const Mat& img)
+{
+    if (img.empty()) return;
+    std::lock_guard<std::mutex> lk(g_guardMtx);
+    g_guardImg = img.clone();
+}
+
+static void startWatchdog(int limitMs)
+{
+    touchProgress("启动");
+    std::thread([limitMs]() {
+        while (true)
+        {
+            sleepMs(300);
+            const int64_t gap = nowMs() - g_progressMs;
+            if (gap < limitMs) continue;
+
+            const char* st = g_stage;               /* 快照一次，后面都用这个 */
+            cerr << "\n[看门狗] 程序已经 " << (int)(gap / 1000) << " 秒没有进展，卡在：「"
+                 << st << "」这一步\n";
+            if (strcmp(st, "读帧") == 0)
+            {
+                cerr << "[看门狗] 原因：摄像头不再送出画面（虚拟机里的 USB 摄像头卡住了），"
+                        "不是识别算法的问题。把摄像头重新连接一次再运行通常就好\n";
+            }
+            else
+            {
+                cerr << "[看门狗] 原因：这一步计算量过大，单次耗时超过 " << limitMs / 1000 << " 秒\n";
+            }
+
+            Mat last;
+            {
+                std::lock_guard<std::mutex> lk(g_guardMtx);
+                if (!g_guardImg.empty()) last = g_guardImg.clone();
+            }
+            if (!last.empty())
+            {
+                const string p = resultPath("qr_stall");
+                if (imwrite(p, last))
+                    cerr << "[看门狗] 卡死前最后一帧已存到 " << resultDirAbs() << "/" << p.substr(7) << "\n";
+            }
+            printSaved("程序卡死，被看门狗终止（见上方 [看门狗] 行）");
+            cout.flush();
+            cerr.flush();
+            ::_Exit(9);
+        }
+    }).detach();
+}
+
+/* ============================ 曝光 ============================ */
+/* 让画面比自动曝光暗一些。
+   做法：先读出自动曝光当时的曝光时间，再切成手动曝光，并把曝光时间缩短到它的
+   CAM_EXPOSURE_PERCENT%。之所以"按比例缩"而不是写死一个值：不同光线、不同型号摄像头的
+   自动曝光值差别很大，写死一个值在暗处会一片黑、在亮处又不够暗。
+   必须在分辨率设置完之后再调：有些驱动在改分辨率时会把曝光重置回自动。
+   tag：打印日志时用来区分是哪个阶段 */
+static void applyExposure(VideoCapture& cap, const char* tag)
+{
+    if (!CAM_MANUAL_EXPOSURE) return;
+
+    const double autoVal = cap.get(CAP_PROP_EXPOSURE);      /* 自动曝光下的当前值 */
+    if (!cap.set(CAP_PROP_AUTO_EXPOSURE, 1))                 /* V4L2 后端：1 = 手动，3 = 自动 */
+    {
+        cout << "[信息] " << tag << "：摄像头不支持手动曝光，保持自动曝光" << endl;
+        return;
+    }
+
+    int target;
+    if (autoVal > 0)
+        target = std::max(CAM_EXPOSURE_MIN, (int)(autoVal * CAM_EXPOSURE_PERCENT / 100.0));
+    else
+        target = CAM_EXPOSURE_FALLBACK;
+
+    /* 刚从自动切到手动时，驱动要一点时间把模式落实，紧接着写曝光值常被拒绝（返回失败）。
+       所以失败就等 100 毫秒再试，最多 5 次 */
+    bool ok = false;
+    for (int attempt = 1; attempt <= 5 && !ok; ++attempt)
+    {
+        ok = cap.set(CAP_PROP_EXPOSURE, target);
+        if (!ok) sleepMs(100);
+    }
+
+    const double real = cap.get(CAP_PROP_EXPOSURE);         /* 读回来确认真的生效 */
+    const double mode = cap.get(CAP_PROP_AUTO_EXPOSURE);    /* V4L2：1 = 手动，3 = 自动 */
+    cout << "[信息] " << tag << "：曝光 自动时 " << autoVal
+         << " -> 手动目标 " << target << "，实际生效 " << real
+         << "，曝光模式读回 " << mode
+         << "（单位 0.1 毫秒，数值越小画面越暗）" << endl;
+    if (!ok)
+    {
+        cap.set(CAP_PROP_AUTO_EXPOSURE, 3);                 /* 设不进去就恢复自动，避免半手动状态 */
+        cout << "[提示] " << tag << "：这台摄像头在虚拟机里不接受手动曝光值，已恢复自动曝光。"
+             << "可以在终端执行  v4l2-ctl -d /dev/video0 --list-ctrls  把输出发给开发人员看" << endl;
+    }
 }
 
 /* ============================ 摄像头 ============================ */
@@ -221,7 +379,7 @@ static VideoCapture openCamera()
         VideoCapture cap(idx, CAP_V4L2);
         if (cap.isOpened())
         {
-            cout << "[信息] 成功打开摄像头索引: " << idx << endl;
+            cout << "[信息] 成功打开摄像头索引: " << idx << "（图案识别阶段：自动曝光，不调）" << endl;
             return cap;
         }
     }
@@ -230,29 +388,61 @@ static VideoCapture openCamera()
     return VideoCapture();
 }
 
-/* 关闭后重新打开并设成 720p：V4L2 在推流中途改分辨率经常不生效或只改一半，
-   必须在第一次 read 之前把分辨率设好（二维码识别依赖高清帧） */
-static VideoCapture reopenCamera720p()
+/* 二维码扫描专用：按"从高到低"依次试几种分辨率，取摄像头真的能稳定出帧的最高一档。
+   原因：2 米外的码只有约 100 像素宽，分辨率每高一档，码就多出几十个像素，直接决定能否解码。
+   但请求的分辨率摄像头可能不支持（驱动会悄悄换成一档低的），所以必须：
+     ① 读回实际分辨率，与请求的不一致就不算；
+     ② 真的读 1 秒帧，一帧都出不来的也不算。
+   后端顺序：先 V4L2（图案识别阶段用的就是它，虚拟机里最稳），再 CAP_ANY（自动协商）。
+   gotFrames：带出预热 1 秒内读到的帧数 */
+static VideoCapture openQrCamera(int& gotFrames)
 {
-    for (int idx = 0; idx < 10; ++idx)
+    struct Res { int w, h; };
+    static const Res resList[] = { {1920, 1080}, {1600, 1200}, {1280, 720} };
+    static const int backends[] = { CAP_V4L2, CAP_ANY };
+
+    for (int backend : backends)
     {
-        /* 与原版完全一致：不指定后端（CAP_ANY），由 OpenCV 自动协商 */
-        VideoCapture cap(idx);
-        if (cap.isOpened())
+        for (const Res& r : resList)
         {
-            /* 720p 未压缩格式受 USB 带宽限制只有几 fps，先请求 MJPG
-               （摄像头不支持时该设置被自动忽略，无副作用） */
-            cap.set(CAP_PROP_FOURCC, VideoWriter::fourcc('M', 'J', 'P', 'G'));
-            cap.set(CAP_PROP_FRAME_WIDTH,  1280);
-            cap.set(CAP_PROP_FRAME_HEIGHT, 720);
-            cap.set(CAP_PROP_AUTOFOCUS, 1);
-            cout << "[信息] 二维码阶段重开摄像头 idx=" << idx
-                 << "  实际分辨率 " << (int)cap.get(CAP_PROP_FRAME_WIDTH)
-                 << "x" << (int)cap.get(CAP_PROP_FRAME_HEIGHT)
-                 << "  帧率 " << cap.get(CAP_PROP_FPS) << " fps" << endl;
-            return cap;
+            for (int idx = 0; idx < 10; ++idx)
+            {
+                VideoCapture cap(idx, backend);
+                if (!cap.isOpened()) continue;
+
+                /* 720p 未压缩格式受 USB 带宽限制只有几 fps，先请求 MJPG */
+                cap.set(CAP_PROP_FOURCC, VideoWriter::fourcc('M', 'J', 'P', 'G'));
+                cap.set(CAP_PROP_FRAME_WIDTH,  r.w);
+                cap.set(CAP_PROP_FRAME_HEIGHT, r.h);
+                cap.set(CAP_PROP_AUTOFOCUS, 1);
+                const int aw = (int)cap.get(CAP_PROP_FRAME_WIDTH);
+                const int ah = (int)cap.get(CAP_PROP_FRAME_HEIGHT);
+                const bool sizeOk = (aw == r.w && ah == r.h);
+
+                int got = 0;
+                if (sizeOk)
+                {
+                    Mat warm;
+                    const int64_t tWarm = nowMs();
+                    while (nowMs() - tWarm < 1000) { if (cap.read(warm) && !warm.empty()) ++got; }
+                }
+
+                cout << "[信息] 摄像头 " << (backend == CAP_V4L2 ? "V4L2" : "自动协商")
+                     << " idx=" << idx << "  请求 " << r.w << "x" << r.h
+                     << "  实际 " << aw << "x" << ah << "  预热 1 秒 " << got << " 帧"
+                     << (sizeOk ? "" : "（摄像头不支持这一档）") << endl;
+                if (sizeOk && got >= 3)
+                {
+                    gotFrames = got;
+                    applyExposure(cap, "二维码阶段");      /* 分辨率定下来之后再调曝光 */
+                    return cap;
+                }
+                cap.release();
+                break;      /* 这个后端下只认第一台摄像头，换下一档分辨率 */
+            }
         }
     }
+    gotFrames = 0;
     return VideoCapture();
 }
 
@@ -310,8 +500,132 @@ struct DetectedShapes
     Rect box;
 };
 
+/* 对一个黑底候选做"拉正 + 找三个图形"，三个都找到且聚拢才算成功 */
+static bool tryBase(const Mat& work, const vector<Point>& baseContour, int baseThr,
+                    double areaScale, double inv, int candIdx, DetectedShapes& out)
+{
+    static const Mat k3 = getStructuringElement(MORPH_RECT, Size(3, 3));
+
+    /* 黑底是凸的方形；图形贴边会在轮廓上咬出缺口（如白三角贴着左边），
+       所以先取凸包把缺口补回来，再拟合四个角 */
+    vector<Point> hull;
+    convexHull(baseContour, hull);
+    vector<Point2f> quad;
+    {
+        const double peri = arcLength(hull, true);
+        for (double eps : { 0.02, 0.03, 0.05 })
+        {
+            vector<Point> approx;
+            approxPolyDP(hull, approx, eps * peri, true);
+            if ((int)approx.size() == 4) { quad.assign(approx.begin(), approx.end()); break; }
+        }
+        if (quad.empty())
+        {
+            Point2f p4[4];
+            minAreaRect(hull).points(p4);
+            quad.assign(p4, p4 + 4);
+        }
+        Point2f cen(0, 0);
+        for (const auto& p : quad) cen += p;
+        cen *= 0.25f;
+        sort(quad.begin(), quad.end(), [&cen](const Point2f& a, const Point2f& b) {
+            return atan2(a.y - cen.y, a.x - cen.x) < atan2(b.y - cen.y, b.x - cen.x);
+        });
+    }
+    auto sideLen = [](const Point2f& a, const Point2f& b) { return (float)norm(a - b); };
+    const float baseSide = std::max({ sideLen(quad[0], quad[1]), sideLen(quad[1], quad[2]),
+                                      sideLen(quad[2], quad[3]), sideLen(quad[3], quad[0]) });
+    const int S = std::min(std::max((int)(baseSide * 3), 400), 700);   // 放大 3 倍，小图形也看得清
+    const vector<Point2f> dstQuad = { { 0.f, 0.f }, { (float)S, 0.f },
+                                     { (float)S, (float)S }, { 0.f, (float)S } };
+    const Mat H = getPerspectiveTransform(quad, dstQuad);
+
+    Mat rectV;
+    warpPerspective(work, rectV, H, Size(S, S), INTER_CUBIC);
+    /* 最外一圈清黑：贴边的图形不会和黑底外的白纸连成一片 */
+    const int ring = std::max(2, S / 50);
+    rectV(Rect(0, 0, S, ring)).setTo(0);
+    rectV(Rect(0, S - ring, S, ring)).setTo(0);
+    rectV(Rect(0, 0, ring, S)).setTo(0);
+    rectV(Rect(S - ring, 0, ring, S)).setTo(0);
+
+    /* 亮阈值跟着实际命中的黑底阈值走（baseThr + 30） */
+    const int brightThr = std::min(baseThr + 30, 160);
+    Mat bright;
+    threshold(rectV, bright, brightThr, 255, THRESH_BINARY);
+    morphologyEx(bright, bright, MORPH_OPEN, k3);
+    vector<vector<Point>> contours;
+    findContours(bright, contours, RETR_EXTERNAL, CHAIN_APPROX_SIMPLE);
+
+    if (SHAPE_DEBUG)
+    {
+        ensureResultDir();
+        char name[64];
+        snprintf(name, sizeof(name), "result/debug_rect_%d.png", candIdx);
+        imwrite(name, rectV);
+        snprintf(name, sizeof(name), "result/debug_bin_%d.png", candIdx);
+        imwrite(name, bright);
+    }
+
+    /* 面积门槛：按拉正放大比折算到拉正坐标系 */
+    const double minShapeRect =
+        100.0 * areaScale * (double)S * S / (contourArea(hull) + 1e-6);
+
+    double triArea = 0, sqArea = 0, cirArea = 0;
+    vector<Point> triR, sqR, cirR;
+    for (const auto& c : contours)
+    {
+        const double area = contourArea(c);
+        if (area < minShapeRect) continue;
+
+        const double peri = arcLength(c, true);
+        vector<Point> approx;
+        approxPolyDP(c, approx, 0.02 * peri, true);
+
+        const int shape = classifyShape(approx, area, peri);
+        if (shape == 0 && area > triArea) { triArea = area; triR = c; }
+        if (shape == 1 && area > sqArea)  { sqArea  = area; sqR  = c; }
+        if (shape == 2 && area > cirArea) { cirArea = area; cirR = c; }
+    }
+    if (triR.empty() || sqR.empty() || cirR.empty()) return false;
+
+    /* 三图形聚拢检查：都印在同一块黑底上，中心距不应超过图形尺寸的 3 倍 */
+    {
+        const Rect bt = boundingRect(triR), bs = boundingRect(sqR), bc = boundingRect(cirR);
+        const double maxDim = std::max({ bt.width, bt.height, bs.width, bs.height,
+                                         bc.width, bc.height });
+        const Point2f ct(bt.x + bt.width / 2.0f, bt.y + bt.height / 2.0f);
+        const Point2f cs(bs.x + bs.width / 2.0f, bs.y + bs.height / 2.0f);
+        const Point2f cc(bc.x + bc.width / 2.0f, bc.y + bc.height / 2.0f);
+        const double maxDist = std::max({ norm(ct - cs), norm(ct - cc), norm(cs - cc) });
+        if (maxDist > 3.0 * std::max(maxDim, 1.0)) return false;
+    }
+
+    /* 轮廓映射回原帧坐标 */
+    const Mat Hinv = H.inv();
+    auto mapBack = [&Hinv, inv](const vector<Point>& c) -> vector<Point> {
+        vector<Point2f> src, warped;
+        src.reserve(c.size());
+        for (const auto& p : c) src.emplace_back((float)p.x, (float)p.y);
+        perspectiveTransform(src, warped, Hinv);
+        vector<Point> res;
+        res.reserve(warped.size());
+        for (const auto& p : warped)
+            res.emplace_back(cvRound(p.x * inv), cvRound(p.y * inv));
+        return res;
+    };
+    out.tri = mapBack(triR);
+    out.sq  = mapBack(sqR);
+    out.cir = mapBack(cirR);
+    out.valid = true;
+    out.box = boundingRect(out.tri) | boundingRect(out.sq) | boundingRect(out.cir);
+    return true;
+}
+
 /* 像二维码一样：先锁定黑底 -> 透视拉正成标准方块 -> 在拉正图里找三个图形
-   -> 轮廓映射回原帧（方向几何 / 取色 / 标注都在原帧上做） */
+   -> 轮廓映射回原帧（方向几何 / 取色 / 标注都在原帧上做）。
+   画面里可能有别的黑东西（黑衣服、黑沙发），所以不赌"最大那块"，
+   而是把暗色块按面积从大到小逐个试：谁能找出三角 + 圆 + 方，谁就是黑底 */
 static DetectedShapes detectShapes(const Mat& frame)
 {
     DetectedShapes out;
@@ -324,155 +638,48 @@ static DetectedShapes detectShapes(const Mat& frame)
     cv::max(v, ch[2], v);
     GaussianBlur(v, v, Size(5, 5), 0);
 
-    /* 宽于 640 的帧先等比缩小再算，阈值按面积比折算 */
+    /* 宽于 640 的帧等比缩小后再算（提速 + 抗噪），轮廓最后放大回原帧 */
     const double s = (frame.cols > 640) ? 640.0 / frame.cols : 1.0;
+    Mat work = v;
+    if (s < 1.0) resize(v, work, Size(), s, s, INTER_AREA);
     const double areaScale = s * s;
-    static const Mat openKernel = getStructuringElement(MORPH_RECT, Size(3, 3));
+    const double inv = 1.0 / s;
+    const double frameArea = (double)work.rows * work.cols;
+    static const Mat k3 = getStructuringElement(MORPH_RECT, Size(3, 3));
 
-    /* ---- 1. 锁定黑底：面积 / 宽高比 / 实心度都合理的最大暗色块 ----
-       ★面积下限自适应：只要求占画面 0.2%，远近通吃（固定 10000 像素在
-       640 宽、1.5 米距离时黑底只有约 9500，每帧都被拒 → 永远 hit:0）。
-       衣服裤子等背景由宽高比 + 实心度筛掉。暗阈值 70 不行再试 90。 */
-    vector<Point> baseContour;
-    double baseArea = 0;
-    const double frameArea = (double)v.rows * v.cols;
-    const double minBase = 0.002 * frameArea;
-    for (int darkThr : { 70, 90 })
+    /* 暗阈值从 70 起逐档放宽到 110：黑底打印偏灰 / 光线偏暗都能抓到 */
+    for (int thr : { 70, 90, 110 })
     {
         Mat dark;
-        threshold(v, dark, darkThr, 255, THRESH_BINARY_INV);
-        morphologyEx(dark, dark, MORPH_OPEN, openKernel);
-        vector<vector<Point>> contours;
-        findContours(dark, contours, RETR_EXTERNAL, CHAIN_APPROX_SIMPLE);
-        for (size_t i = 0; i < contours.size(); ++i)
+        threshold(work, dark, thr, 255, THRESH_BINARY_INV);
+        morphologyEx(dark, dark, MORPH_OPEN, k3);
+        vector<vector<Point>> cs;
+        findContours(dark, cs, RETR_EXTERNAL, CHAIN_APPROX_SIMPLE);
+
+        /* 收集候选并按面积从大到小排序，最多试 4 个 */
+        vector<pair<double, size_t>> order;
+        for (size_t i = 0; i < cs.size(); ++i)
         {
-            const double a = contourArea(contours[i]);
-            if (a < minBase || a > 0.35 * frameArea) continue;   // 太小 / 太大都不要
-            const Rect r = boundingRect(contours[i]);
+            const double a = contourArea(cs[i]);
+            if (a < 0.001 * frameArea || a > 0.6 * frameArea) continue;
+            const Rect r = boundingRect(cs[i]);
             const double ar = (double)r.width / (double)std::max(r.height, 1);
-            if (ar < 0.35 || ar > 2.8) continue;                 // 细长条（裤腿等）不要
-            const RotatedRect rr = minAreaRect(contours[i]);
-            const double fill = a / ((double)rr.size.width * rr.size.height + 1e-6);
-            if (fill < 0.6) continue;                            // 黑底是实心方块，镂空的不要
-            if (a > baseArea) { baseArea = a; baseContour = contours[i]; }
+            if (ar < 0.3 || ar > 3.3) continue;               // 只排除极细长的条
+            order.emplace_back(a, i);
         }
-        if (!baseContour.empty()) break;                         // 70 档已找到就不用试 90
-    }
-    if (baseContour.empty()) return out;
+        sort(order.begin(), order.end(),
+             [](const pair<double, size_t>& a, const pair<double, size_t>& b) {
+                 return a.first > b.first;
+             });
 
-    /* ---- 2. 黑底四角 -> 透视拉正成标准方块 ---- */
-    vector<Point2f> quad;
-    {
-        vector<Point> approx;
-        approxPolyDP(baseContour, approx,
-                     0.02 * arcLength(baseContour, true), true);
-        if ((int)approx.size() == 4)
-            quad.assign(approx.begin(), approx.end());
-        else
+        const size_t nTry = std::min<size_t>(order.size(), 4);
+        for (size_t k = 0; k < nTry; ++k)
         {
-            Point2f p4[4];
-            minAreaRect(baseContour).points(p4);                 // 兜底：旋转矩形四角
-            quad.assign(p4, p4 + 4);
+            DetectedShapes trial;
+            if (tryBase(work, cs[order[k].second], thr, areaScale, inv, (int)k, trial))
+                return trial;
         }
-        Point2f cen(0, 0);
-        for (const auto& p : quad) cen += p;
-        cen.x /= 4.0f; cen.y /= 4.0f;
-        sort(quad.begin(), quad.end(), [&cen](const Point2f& a, const Point2f& b) {
-            return atan2(a.y - cen.y, a.x - cen.x) < atan2(b.y - cen.y, b.x - cen.x);
-        });
     }
-    auto sideLen = [](const Point2f& a, const Point2f& b) { return (float)norm(a - b); };
-    const float baseSide = std::max({ sideLen(quad[0], quad[1]), sideLen(quad[1], quad[2]),
-                                       sideLen(quad[2], quad[3]), sideLen(quad[3], quad[0]) });
-    const int S = std::min(std::max((int)baseSide, 300), 800);   // 拉正后方块边长
-    const int margin = std::max(S / 20, 4);                      // 目标框内缩，避免白色纸边混入
-    /* 注意：getPerspectiveTransform 的两个参数必须同为 vector 或同为数组，
-       混用 vector + C 数组会因重载不匹配而编译失败 */
-    const vector<Point2f> dstQuad = { { (float)margin,       (float)margin },
-                                      { (float)(S - margin), (float)margin },
-                                      { (float)(S - margin), (float)(S - margin) },
-                                      { (float)margin,       (float)(S - margin) } };
-    const Mat H = getPerspectiveTransform(quad, dstQuad);
-
-    Mat rectV;
-    warpPerspective(v, rectV, H, Size(S, S), INTER_CUBIC);
-
-    /* ---- 3. 在拉正的黑底内找亮图形（视角/倾斜已归一，背景已被隔离） ----
-       ★Otsu 自适应阈值替代固定 90：拉正图里只有"黑底 + 亮图形"两档灰度，
-       Otsu 永远能把它们分开，光线强弱都不怕 */
-    Mat bright;
-    threshold(rectV, bright, 0, 255, THRESH_BINARY | THRESH_OTSU);
-    morphologyEx(bright, bright, MORPH_OPEN, openKernel);
-    vector<vector<Point>> contours;
-    findContours(bright, contours, RETR_EXTERNAL, CHAIN_APPROX_SIMPLE);
-
-    /* 拉正图中的面积阈值 = 原阈值 × s² × (S²/baseArea)（拉正的面积放大比） */
-    const double minShapeRect =
-        MIN_SHAPE_AREA * areaScale * (double)S * (double)S / (baseArea + 1e-6);
-
-    double triArea = 0, sqArea = 0, cirArea = 0;
-    vector<Point> triR, sqR, cirR;                               // 拉正坐标系下的轮廓
-    for (size_t i = 0; i < contours.size(); ++i)
-    {
-        const double area = contourArea(contours[i]);
-        if (area < minShapeRect) continue;
-
-        const double peri = arcLength(contours[i], true);
-        vector<Point> approx;
-        approxPolyDP(contours[i], approx, 0.02 * peri, true);
-
-        const int shape = classifyShape(approx, area, peri);
-        if (shape == 0 && area > triArea) { triArea = area; triR = contours[i]; }
-        if (shape == 1 && area > sqArea)  { sqArea  = area; sqR  = contours[i]; }
-        if (shape == 2 && area > cirArea) { cirArea = area; cirR = contours[i]; }
-    }
-
-    /* ---- 4. 轮廓映射回原帧坐标 ---- */
-    const Mat Hinv = H.inv();
-    auto mapBack = [&Hinv](const vector<Point>& c) {
-        if (c.empty()) return vector<Point>{};
-        vector<Point2f> src, warped;
-        src.reserve(c.size());
-        for (const auto& p : c) src.emplace_back((float)p.x, (float)p.y);
-        perspectiveTransform(src, warped, Hinv);
-        vector<Point> outP;
-        outP.reserve(warped.size());
-        for (const auto& p : warped) outP.emplace_back(cvRound(p.x), cvRound(p.y));
-        return outP;
-    };
-    out.tri = mapBack(triR);
-    out.sq  = mapBack(sqR);
-    out.cir = mapBack(cirR);
-
-    /* 若处理时缩放过，再放大回原图分辨率 */
-    if (s < 1.0)
-    {
-        const double inv = 1.0 / s;
-        auto upscale = [inv](vector<Point>& c) {
-            for (auto& p : c) { p.x = cvRound(p.x * inv); p.y = cvRound(p.y * inv); }
-        };
-        upscale(out.tri); upscale(out.sq); upscale(out.cir);
-    }
-
-    out.valid = !out.tri.empty() && !out.sq.empty() && !out.cir.empty();
-
-    /* ★保险②：三图形聚拢检查（拉正后正常情况必然通过，仅作防异常兜底） */
-    if (out.valid)
-    {
-        const Rect bt = boundingRect(out.tri), bs = boundingRect(out.sq),
-                   bc = boundingRect(out.cir);
-        const double maxDim = std::max({ bt.width, bt.height,
-                                         bs.width, bs.height,
-                                         bc.width, bc.height });
-        const Point2f ct((bt.x + bt.width  / 2.0f), (bt.y + bt.height  / 2.0f));
-        const Point2f cs((bs.x + bs.width  / 2.0f), (bs.y + bs.height  / 2.0f));
-        const Point2f cc((bc.x + bc.width  / 2.0f), (bc.y + bc.height  / 2.0f));
-        const double maxDist = std::max({ norm(ct - cs), norm(ct - cc), norm(cs - cc) });
-        if (maxDist > 2.5 * std::max(maxDim, 1.0)) out.valid = false;
-    }
-
-    if (out.valid)
-        out.box = boundingRect(out.tri) | boundingRect(out.sq) | boundingRect(out.cir);
     return out;
 }
 
@@ -525,6 +732,7 @@ static bool detectDirection(VideoCapture& cap, string& directionOut, Mat& annota
     const double frameIntervalMs = 1000.0 / TARGET_FPS;
     int64_t lastFrame = 0;
     int hitCount = 0;
+    Mat lastImg;
 
     /* 不设超时：没识别到就一直识别（ESC 手动退出） */
     while (true)
@@ -534,6 +742,7 @@ static bool detectDirection(VideoCapture& cap, string& directionOut, Mat& annota
         Mat frame;
         if (!cap.read(frame) || frame.empty()) { sleepMs(5); continue; }
         lastFrame = nowMs();
+        lastImg = frame;                                  // 只拷头，留作失败时的现场
 
         DetectedShapes cur = detectShapes(frame);
         if (cur.valid) ++hitCount; else hitCount = 0;
@@ -557,13 +766,27 @@ static bool detectDirection(VideoCapture& cap, string& directionOut, Mat& annota
         imshow("Mortar - Detect", frame);
         if (waitKey(1) == 27) break;
     }
+    /* 没识别出来就退出（ESC）：把最后一帧存下来，方便事后看当时画面 */
+    saveImage(lastImg, "detect_fail", "图案识别未完成时的最后一帧");
     return false;
 }
 
 /* ============================ 二维码解码 ============================ */
+/* OpenCV 自带解码器是否参与。
+   本机 OpenCV 没有链接 QUIRC（运行日志会出现 "Library QUIRC is not linked"），
+   OpenCV 解码永远返回空，却每次都要跑完整检测，一次白耗几十到几百毫秒。
+     有 zbar   ：默认 false —— 完全跳过 OpenCV 解码，全程 zbar（本机情况）
+     没有 zbar ：强制 true  —— 只能靠 OpenCV */
+#ifndef HAVE_ZBAR
+static const bool USE_OPENCV_DECODER = true;
+#else
+static const bool USE_OPENCV_DECODER = false;
+#endif
+
 static string tryDecode(const Mat& img, QRCodeDetector& qr)
 {
     if (img.empty()) return "";
+    if (!USE_OPENCV_DECODER) return "";     // OpenCV 解码不可用：直接跳过，不浪费时间
     // detectAndDecodeCurved 对透视畸变/倾斜二维码更强（OpenCV >= 4.5.2）
 #if (CV_VERSION_MAJOR > 4) || (CV_VERSION_MAJOR == 4 && CV_VERSION_MINOR > 5) \
     || (CV_VERSION_MAJOR == 4 && CV_VERSION_MINOR == 5 && CV_VERSION_PATCH >= 2)
@@ -604,11 +827,24 @@ static double sharpnessOf(const Mat& gray)
 static string zbarDecode(const Mat& gray)
 {
     if (gray.empty()) return "";
+    /* 一次解码内部会连续调用 zbar 很多次。每次调用都：① 处理一下窗口事件
+       （让窗口不僵住、能响应系统）；② 登记一次"有进展"（不让看门狗误判） */
+    pollKey();
+    g_progressMs = nowMs();
     Mat wrapped;
     if (gray.isContinuous()) wrapped = gray;
     else gray.copyTo(wrapped);
-    zbar::ImageScanner scanner;
-    scanner.set_config(zbar::ZBAR_NONE, zbar::ZBAR_CFG_ENABLE, 1);
+
+    /* 扫描器只创建一次，并且只开二维码：关掉条形码等其它码制，每次扫描快数倍 */
+    static zbar::ImageScanner scanner;
+    static bool scannerReady = false;
+    if (!scannerReady)
+    {
+        scanner.set_config(zbar::ZBAR_NONE,    zbar::ZBAR_CFG_ENABLE, 0);   // 先全部关闭
+        scanner.set_config(zbar::ZBAR_QRCODE, zbar::ZBAR_CFG_ENABLE, 1);   // 只开二维码
+        scannerReady = true;
+    }
+
     zbar::Image imgZ(wrapped.cols, wrapped.rows, "Y800",
                      (uchar*)wrapped.data, wrapped.cols * wrapped.rows);
     scanner.scan(imgZ);
@@ -624,16 +860,48 @@ static string zbarDecode(const Mat& gray)
 }
 #endif
 
-static void orderQuad(const vector<Point>& pts, vector<Point2f>& quad)
+/* 画线用：OpenCV 的 polylines 只接受整数点（CV_32S），
+   传带小数的 Point2f 会触发断言 "p.checkVector(2, CV_32S) >= 0" 直接崩溃。
+   解码仍然用带小数的角点，只有画框时才转成整数 */
+static vector<Point> toDrawPts(const vector<Point2f>& pts)
+{
+    vector<Point> out;
+    out.reserve(pts.size());
+    for (const auto& p : pts) out.emplace_back(cvRound(p.x), cvRound(p.y));
+    return out;
+}
+
+static void orderQuad(const vector<Point2f>& pts, vector<Point2f>& quad)
 {
     Point2f cen(0, 0);
-    for (const auto& p : pts) cen += Point2f(p);
+    for (const auto& p : pts) cen += p;
     cen.x /= 4; cen.y /= 4;
     quad.clear();
-    for (const auto& p : pts) quad.push_back(Point2f(p));
+    for (const auto& p : pts) quad.push_back(p);
     sort(quad.begin(), quad.end(), [&](const Point2f& a, const Point2f& b) {
         return atan2(a.y - cen.y, a.x - cen.x) < atan2(b.y - cen.y, b.x - cen.x);
     });
+}
+
+/* 码的四条边平均长度（像素） */
+static float quadSide(const vector<Point2f>& quad)
+{
+    auto d = [](const Point2f& a, const Point2f& b) { return (float)norm(a - b); };
+    return (d(quad[0], quad[1]) + d(quad[1], quad[2]) +
+            d(quad[2], quad[3]) + d(quad[3], quad[0])) * 0.25f;
+}
+
+/* 把 4 个角点围住的码透视拉正成边长 L 的正方形，四周留一圈静区（白边） */
+static Mat warpQuadTo(const Mat& gray, const vector<Point2f>& quad, int L)
+{
+    const float quiet = std::max(8.0f, L * 0.1f);
+    const int S = cvRound(L + quiet * 2);
+    const Point2f dst[4] = { {quiet, quiet}, {quiet + L, quiet},
+                             {quiet + L, quiet + L}, {quiet, quiet + L} };
+    const Mat H = getPerspectiveTransform(quad.data(), dst);
+    Mat flat;
+    warpPerspective(gray, flat, H, Size(S, S), INTER_CUBIC);
+    return flat;
 }
 
 // 透视矫正图上的渐进式解码：多尺寸 × 多变体，按性价比排序，命中即停
@@ -645,6 +913,21 @@ static string decodeRectified(const Mat& flat, QRCodeDetector& qr)
     {
         Mat img;
         resize(flat, img, Size(size, size), 0, 0, INTER_CUBIC);
+#ifdef HAVE_ZBAR
+        if (!USE_OPENCV_DECODER)
+        {
+            /* 本机路径：zbar 优先，原图 → Otsu 二值 → 锐化 → 自适应二值，命中即停 */
+            if ((data = zbarDecode(img)).size()) return data;
+            Mat bw;
+            threshold(img, bw, 0, 255, THRESH_BINARY | THRESH_OTSU);
+            if ((data = zbarDecode(bw)).size()) return data;
+            if ((data = zbarDecode(unsharp(img))).size()) return data;
+            adaptiveThreshold(img, bw, 255, ADAPTIVE_THRESH_GAUSSIAN_C,
+                              THRESH_BINARY, 41, 10);
+            if ((data = zbarDecode(bw)).size()) return data;
+            continue;                        // 这个尺寸解不出，换下一个尺寸
+        }
+#endif
         if ((data = tryDecode(img, qr)).size()) return data;
         if ((data = tryDecode(unsharp(img), qr)).size()) return data;
         Mat bw;
@@ -662,32 +945,113 @@ static string decodeRectified(const Mat& flat, QRCodeDetector& qr)
 }
 
 // 用检测到的 4 角点把二维码透视拉正后解码——检测成功时性价比最高的一步
-static string decodeViaQuad(const Mat& gray, const vector<Point>& pts,
+static string decodeViaQuad(const Mat& gray, const vector<Point2f>& pts,
                             QRCodeDetector& qr)
 {
     vector<Point2f> quad;
     orderQuad(pts, quad);
-    auto d = [](const Point2f& a, const Point2f& b) { return (float)norm(a - b); };
-    float side = max({ d(quad[0],quad[1]), d(quad[1],quad[2]),
-                       d(quad[2],quad[3]), d(quad[3],quad[0]) });
-    int S = min(max((int)(side * 6) + 64, 300), 1600);   // 放大 + 静区
-    vector<Point2f> dst = { {24,24}, {S-24,24}, {S-24,S-24}, {24,S-24} };
-    Mat H = getPerspectiveTransform(quad, dst);
+    const int S = min(max((int)(quadSide(quad) * 6) + 64, 300), 1600);   // 放大 + 静区
+    const Point2f dst[4] = { {24,24}, {(float)S-24,24}, {(float)S-24,(float)S-24}, {24,(float)S-24} };
+    Mat H = getPerspectiveTransform(quad.data(), dst);
     Mat flat;
     warpPerspective(gray, flat, H, Size(S, S), INTER_CUBIC);
     return decodeRectified(flat, qr);
 }
 
+#ifdef HAVE_ZBAR
+/* 已知 4 个角点时的 zbar 解码（USE_OPENCV_DECODER=false 时走这里）。
+   只处理码本身那一小块：把码拉正后按原边长的 3~8 倍放大（覆盖不同模块数的码），
+   每个尺寸下依次试 原图 → 锐化 → Otsu 二值 → 自适应二值，命中即停。
+   以前是整帧放大 2 倍再扫 2560x1440 的大图：对小码没有增加任何信息，
+   却每次白耗一两百毫秒，把帧率拖到 3 fps。 */
+static string decodeCropZbar(const Mat& gray, const vector<Point2f>& quad)
+{
+    const float side = quadSide(quad);
+    if (side < 8) return "";
+    string data;
+    for (double k : { 4.0, 6.0, 3.0, 8.0 })
+    {
+        const Mat flat = warpQuadTo(gray, quad, cvRound(side * k));
+        const int L = cvRound(side * k);
+        const int blk = std::max(3, (L / 20) | 1);      // 自适应二值的窗口约 2 个模块宽，必须为奇数
+        for (int variant = 0; variant < 4; ++variant)
+        {
+            Mat img;
+            switch (variant)
+            {
+                case 0: img = flat; break;
+                case 1: img = unsharp(flat); break;
+                case 2: threshold(flat, img, 0, 255, THRESH_BINARY | THRESH_OTSU); break;
+                default:
+                    adaptiveThreshold(flat, img, 255, ADAPTIVE_THRESH_GAUSSIAN_C,
+                                      THRESH_BINARY, blk, 5);
+            }
+            if ((data = zbarDecode(img)).size()) return data;
+        }
+    }
+    /* 拉正一直失败：角点可能不够准，换"不拉正、只把码周围裁出来放大"再试 */
+    {
+        Rect b = boundingRect(quad);
+        const int pad = std::max(b.width, b.height) / 2;
+        const Rect roi = Rect(b.x - pad, b.y - pad, b.width + pad * 2, b.height + pad * 2)
+                         & Rect(0, 0, gray.cols, gray.rows);
+        Mat up;
+        resize(gray(roi), up, Size(), 4, 4, INTER_CUBIC);
+        if ((data = zbarDecode(up)).size()) return data;
+        if ((data = zbarDecode(unsharp(up))).size()) return data;
+        Mat bw;
+        threshold(up, bw, 0, 255, THRESH_BINARY | THRESH_OTSU);
+        if ((data = zbarDecode(bw)).size()) return data;
+    }
+    return "";
+}
+#endif
+
 // 智能解码一帧灰度图：快路径 → 透视矫正 → ROI 放大 → zbar → 全图兜底
-static string decodeFrameSmart(const Mat& gray, QRCodeDetector& qr)
+// ptsKnown：调用方已经检测到的 4 个角点（有就传入，省掉一次整帧检测；带小数，拉正更准）
+static string decodeFrameSmart(const Mat& gray, QRCodeDetector& qr,
+                               const vector<Point2f>* ptsKnown = nullptr)
 {
     string data;
+
+#ifdef HAVE_ZBAR
+    /* ===== 本机快速路径（OpenCV 无 QUIRC 时全程 zbar）=====
+       0) 原图直解，最便宜；  1) 有角点就只裁码那一块拉正放大后解；
+       2) 没有角点时才做全图放大兜底。前面的步骤已经跑过完整检测，
+       这里不再做任何注定失败的 OpenCV 解码。 */
+    if (!USE_OPENCV_DECODER)
+    {
+        if ((data = zbarDecode(gray)).size()) return data;
+
+        vector<Point2f> pts;
+        bool hasPts = (ptsKnown && ptsKnown->size() == 4);
+        if (hasPts) pts = *ptsKnown;
+        else hasPts = qr.detect(gray, pts) && pts.size() == 4;
+        if (hasPts)
+        {
+            vector<Point2f> quad;
+            orderQuad(pts, quad);
+            if ((data = decodeCropZbar(gray, quad)).size()) return data;
+            return "";                 // 框住了却解不出：全图放大帮不上忙，不再白耗时间
+        }
+
+        Mat up, bw;
+        /* 全图放大兜底远处小码；1080p 输入时限制放大倍数，图太大会很慢 */
+        const double k = std::min(2.0, 2560.0 / std::max(gray.cols, 1));
+        resize(gray, up, Size(), k, k, INTER_CUBIC);
+        if ((data = zbarDecode(up)).size()) return data;
+        threshold(up, bw, 0, 255, THRESH_BINARY | THRESH_OTSU);
+        if ((data = zbarDecode(bw)).size()) return data;
+        if ((data = zbarDecode(unsharp(up))).size()) return data;
+        return "";
+    }
+#endif
 
     // 0) 零成本快路径：清晰、近距时直接命中
     if ((data = tryDecode(gray, qr)).size()) return data;
     if ((data = tryDecode(unsharp(gray), qr)).size()) return data;
 
-    vector<Point> pts;
+    vector<Point2f> pts;
     bool detected = (qr.detect(gray, pts) && pts.size() == 4);
     if (detected)
     {
@@ -951,42 +1315,176 @@ static Mat drawMap(const GridMap& m, const AStarResult& res)
 /* ===================================================================
  *  五、二维码识别阶段
  *  ------------------------------------------------------------------
- *  以下整段【原版照搬】，唯一的改动是 cap 由参数传入 —— 因为摄像头
- *  已经在迫击炮流程里打开了，不能再 new 一个 VideoCapture。
+ *  流程骨架沿用原版（锐度门槛 → 候选帧缓存 → 解码 → 命中即停），
+ *  在此基础上做了三处提速（均可在终端日志里看到效果）：
+ *    1. 定位：detectQRFast —— 跟踪 / 中央放大 / 全图兜底，见下方说明
+ *    2. 解码：OpenCV 无 QUIRC 时全程 zbar，见 USE_OPENCV_DECODER
+ *    3. 去重复：已检测到的角点直接传给解码，不再整帧重新检测
  * =================================================================== */
+/* ============================ 二维码快速定位 ============================ */
+/* 原来每帧都在整张 1280x720 上做原尺寸检测：2 米外的码只有几十到一百像素，
+   OpenCV 检测器对这么小的码很吃力，经常检不出来 → 框出得晚、还会闪。
+   改成三步，按"便宜且容易命中"的顺序找：
+     ① 跟踪：上一帧已经框到，就只在那块小区域里找（最快，框不闪烁）
+     ② 中央放大：裁出画面中央 60%，放大 2 倍再检测——小码变大后才检得出
+     ③ 全图兜底：每 3 帧在整帧原尺寸上找一次，应对二维码不在中央的情况 */
+struct QrTrack
+{
+    Rect roi;              // 跟踪区域（已外扩），为空表示当前没有在跟踪
+    int  lost = 0;         // 连续丢失的帧数
+    long calls = 0;        // 被调用次数
+};
+
+static bool detectQRFast(QRCodeDetector& qr, const Mat& gray, QrTrack& tr,
+                         vector<Point2f>& pts, int& mode)
+{
+    ++tr.calls;
+    mode = 0;
+    const Rect full(0, 0, gray.cols, gray.rows);
+
+    /* 根据命中的角点更新跟踪区域：取外接框中心，向外扩到边长的 2.5 倍 */
+    auto remember = [&](const vector<Point2f>& p) {
+        int minx = gray.cols, miny = gray.rows, maxx = 0, maxy = 0;
+        for (const auto& q : p)
+        {
+            minx = min(minx, (int)floor(q.x)); miny = min(miny, (int)floor(q.y));
+            maxx = max(maxx, (int)ceil(q.x));  maxy = max(maxy, (int)ceil(q.y));
+        }
+        const int half = std::max(maxx - minx, maxy - miny) * 5 / 4 + 8;
+        const Point c((minx + maxx) / 2, (miny + maxy) / 2);
+        tr.roi = Rect(c.x - half, c.y - half, half * 2, half * 2) & full;
+        tr.lost = 0;
+    };
+
+    /* 画面里可能同时有多个二维码（海报、展板上也有）。单码检测会把不同码上的
+       定位图案互相配对，结果一个都框不出来；所以先用多码检测全部找出，取离
+       这张图中心最近的一个（目标码在画面中央）。多码检测失败再退回单码检测。
+       这里用 Point2f 版本的 detect / detectMulti：角点带小数（亚像素），
+       码只有 100 来个像素宽时，取整会带来零点几个模块的拉正误差 */
+    auto findQuads = [&](const Mat& img, vector<Point2f>& out) -> bool {
+        if (qr.detectMulti(img, out) && out.size() >= 4 && out.size() % 4 == 0)
+        {
+            const Point2f cen(img.cols / 2.0f, img.rows / 2.0f);
+            int best = 0;
+            double bestD = 1e18;
+            for (size_t k = 0; k < out.size(); k += 4)
+            {
+                Point2f c(0.f, 0.f);
+                for (int j = 0; j < 4; ++j) c += out[k + j];
+                c *= 0.25f;
+                const double d = norm(c - cen);
+                if (d < bestD) { bestD = d; best = (int)k; }
+            }
+            vector<Point2f> sel(out.begin() + best, out.begin() + best + 4);
+            out.swap(sel);
+            return true;
+        }
+        return qr.detect(img, out) && out.size() == 4;
+    };
+
+    /* ① 跟踪：只在上次的框附近找 */
+    if (tr.roi.area() > 0)
+    {
+        vector<Point2f> p;
+        if (findQuads(gray(tr.roi), p))
+        {
+            const Point2f tl(tr.roi.tl());
+            for (auto& q : p) q += tl;
+            pts = p; mode = 1; remember(pts);
+            return true;
+        }
+        if (++tr.lost > 5) tr.roi = Rect();      // 连丢 5 帧就放弃跟踪
+    }
+
+    /* ② 中央区域裁剪后放大再检测。720p 放大 2 倍；1080p 本身像素够，不放大
+       （放大后图太大，检测反而变慢） */
+    {
+        const int w = gray.cols * 3 / 5, h = gray.rows * 3 / 5;
+        const Rect c((gray.cols - w) / 2, (gray.rows - h) / 2, w, h);
+        const double f = (gray.cols >= 1900) ? 1.0 : 2.0;
+        Mat up;
+        resize(gray(c), up, Size(), f, f, INTER_CUBIC);
+        vector<Point2f> p;
+        if (findQuads(up, p))
+        {
+            for (auto& q : p) { q.x = (float)(q.x / f + c.x); q.y = (float)(q.y / f + c.y); }
+            pts = p; mode = 2; remember(pts);
+            return true;
+        }
+    }
+
+    /* ③ 全图兜底（每 3 帧一次，避免每帧都付整帧检测的代价） */
+    if (tr.calls % 3 == 0 && findQuads(gray, pts))
+    {
+        mode = 3; remember(pts);
+        return true;
+    }
+    return false;
+}
+
 static bool qrStage(VideoCapture& cap, string& qrText)
 {
-    /* 关闭重开，保证 1280x720 真正生效（原版是在推流中途 set，V4L2 下经常无效） */
+    /* 打开摄像头：在第一次 read 之前把分辨率设好（推流中途改分辨率经常不生效） */
     cap.release();
-    cap = reopenCamera720p();
+    int got = 0;
+    g_qrNote = "二维码扫描进行中（程序在扫描途中终止）";     /* 后面每个正常出口都会改成具体原因 */
+    cap = openQrCamera(got);
     if (!cap.isOpened())
     {
-        cerr << "[错误] 二维码阶段无法重新打开摄像头" << endl;
+        cerr << "[错误] 摄像头打不开（V4L2 与自动协商两种后端都失败）" << endl;
+        g_qrNote = "摄像头打不开，没有解出二维码";
         return false;
     }
-    /* 给自动对焦约 1 秒收敛：读帧驱动 AF，预热帧直接丢弃；顺带实测帧率 */
-    {
-        Mat warm;
-        int got = 0;
-        const int64_t tWarm = nowMs();
-        while (nowMs() - tWarm < 1000) { if (cap.read(warm)) ++got; }
-        cout << "[信息] 预热 1 秒读到 " << got << " 帧"
-             << (got < 15 ? "（帧率偏低，二维码解码节奏会变慢）" : "") << endl;
-    }
+    cout << "[信息] 实际分辨率 " << (int)cap.get(CAP_PROP_FRAME_WIDTH)
+         << "x" << (int)cap.get(CAP_PROP_FRAME_HEIGHT)
+         << "，预热 1 秒读到 " << got << " 帧"
+         << (got < 15 ? "（帧率偏低，二维码解码节奏会变慢）" : "") << endl;
     QRCodeDetector qr;
-    cout << "摄像头已打开，请将 2 米外的白纸二维码正对镜头，保持稳定... 按 ESC 退出\n";
+    cout << "摄像头已打开，请将二维码正对镜头，保持稳定... 按 ESC 退出\n";
 
     // ---- 候选帧缓存：保留锐度最高的 3 个已检测帧 ----
-    struct Cand { double sharp; vector<Point> quad; Mat gray; };
+    struct Cand { double sharp; vector<Point2f> quad; Mat gray; };
     vector<Cand> cands;
     long frameNo = 0, lastAttempt = -100;
-    const double SHARP_MIN = 18.0;                 // 低于此值说明太模糊
+    /* 低于此值说明太模糊。原值 18 在 2 米场景实测只有 19，稍一波动就整帧跳过
+       检测，这里放宽到 8：宁可多检几次，也不要该检的时候不检 */
+    const double SHARP_MIN = 8.0;
+    QrTrack track;
+    Mat lastFrame;                                  // 失败时留作现场
+
+    /* 耗时统计：每 5 秒打印一次，便于判断慢在哪一步 */
+    const int64_t tStart = nowMs();
+    double detectMs = 0, decodeMs = 0;
+    int    detectN = 0, decodeN = 0;
+    int64_t tLastLog = tStart, tLastGood = tStart;
+
+    /* 卡死看门狗：超过 8 秒没有任何进展，就打印卡在哪一步并存图退出 */
+    startWatchdog(8000);
 
     while (true)
     {
         Mat frame;
-        if (!cap.read(frame) || frame.empty()) continue;
+        touchProgress("读帧");                      // 卡在这里 = 摄像头不出画面
+        if (!cap.read(frame) || frame.empty())
+        {
+            /* 读帧失败不能原地空转。以前要连败 200 次才报错，一次最长要等 10 秒，
+               窗口会僵住好几分钟被系统判成"无响应"；改成超过 3 秒拿不到帧就报错 */
+            if (nowMs() - tLastGood > 3000)
+            {
+                cerr << "[错误] 摄像头超过 3 秒没有送出画面（虚拟机里的 USB 摄像头卡住了），共读到 "
+                     << frameNo << " 帧" << endl;
+                saveImage(lastFrame, "qr_fail", "摄像头停止出画面前的最后一帧");
+                g_qrNote = "摄像头停止出画面，扫码中止（未解出）";
+                destroyAllWindows();
+                return false;
+            }
+            sleepMs(5);
+            continue;
+        }
+        tLastGood = nowMs();
         ++frameNo;
+        lastFrame = frame.clone();                    // 完整拷贝：留一张不带框、不带字的干净现场图
+        setGuardImg(lastFrame);
 
         Mat gray;
         cvtColor(frame, gray, COLOR_BGR2GRAY);
@@ -994,9 +1492,17 @@ static bool qrStage(VideoCapture& cap, string& qrText)
         string hint = format("sharpness=%.0f", sharp);
         Scalar hintColor(180, 180, 180);
 
-        vector<Point> pts;
-        bool detected = (sharp >= SHARP_MIN) &&
-                        (qr.detect(gray, pts) && pts.size() == 4);
+        vector<Point2f> pts;
+        int mode = 0;
+        bool detected = false;
+        float side = 0;                              // 码在画面里的边长（像素）
+        if (sharp >= SHARP_MIN)
+        {
+            touchProgress("定位");
+            const int64_t t0 = nowMs();
+            detected = detectQRFast(qr, gray, track, pts, mode);
+            detectMs += nowMs() - t0; ++detectN;
+        }
 
         if (sharp < SHARP_MIN)
         {
@@ -1009,8 +1515,10 @@ static bool qrStage(VideoCapture& cap, string& qrText)
         }
         else
         {
-            polylines(frame, pts, true, Scalar(0, 255, 255), 2);
-            hint += "  QR locked, decoding...";
+            polylines(frame, toDrawPts(pts), true, Scalar(0, 255, 255), 2);
+            side = quadSide(pts);
+            hint += mode == 1 ? "  QR locked [track]" :
+                     mode == 2 ? "  QR locked [center x2]" : "  QR locked [full]";
             hintColor = Scalar(0, 255, 255);
 
             // 维护锐度 top-3 候选缓存
@@ -1021,32 +1529,149 @@ static bool qrStage(VideoCapture& cap, string& qrText)
             if (cands.size() > 3) cands.pop_back();
         }
 
-        // 解码节流：每 3 帧最多尝试一次，避免窗口卡顿
-        if (frameNo - lastAttempt >= 3)
+        /* 解码：已经框到的帧立刻解码（角点直接传进去，不再重复整帧检测）；
+           没框到时每帧做一次最便宜的"原图直解"，每 6 帧才做一次全图尝试
+           （全图放大那一步很重，做太勤窗口会卡住不刷新） */
+        int64_t tDecode = -1;
+        if (detected)
         {
+            touchProgress("解码");
+            tDecode = nowMs();
             lastAttempt = frameNo;
-            qrText = detected ? decodeFrameSmart(gray, qr) : "";
-            if (qrText.empty() && !cands.empty() && !detected)
-                qrText = decodeFrameSmart(cands.front().gray, qr);   // 用历史最清晰的帧补刀
+            qrText = decodeFrameSmart(gray, qr, &pts);
+        }
+        else if (frameNo - lastAttempt >= 6)
+        {
+            touchProgress("解码-全图");
+            tDecode = nowMs();
+            lastAttempt = frameNo;
+            qrText = decodeFrameSmart(gray, qr);
+            if (qrText.empty() && !cands.empty())
+                qrText = decodeFrameSmart(cands.front().gray, qr, &cands.front().quad);
+        }
+        else
+        {
+            /* 便宜的一步：不放大、不检测，直接让 zbar 扫一遍原图 */
+            touchProgress("解码-原图");
+            tDecode = nowMs();
+#ifdef HAVE_ZBAR
+            if (!USE_OPENCV_DECODER) qrText = zbarDecode(gray);
+            else
+#endif
+                qrText = decodeFrameSmart(gray, qr);
+        }
+        if (tDecode >= 0) { decodeMs += nowMs() - tDecode; ++decodeN; }
+
+        /* 每 5 秒（或每 30 帧）打印一次状态：帧率低的时候也要能看到它还活着 */
+        if (frameNo % 30 == 0 || nowMs() - tLastLog >= 5000)
+        {
+            tLastLog = nowMs();
+            const double sec = (nowMs() - tStart) / 1000.0;
+            cout << format("[二维码] 已运行 %.1fs  共 %ld 帧（%.1f fps）  定位均耗 %.0f ms  解码均耗 %.0f ms",
+                           sec, frameNo, frameNo / std::max(sec, 1e-3),
+                           detectN ? detectMs / detectN : 0.0,
+                           decodeN ? decodeMs / decodeN : 0.0) << endl;
         }
 
         putText(frame, qrText.empty() ? hint : "QR decoded!",
                 Point(20, 40), FONT_HERSHEY_SIMPLEX, 0.85,
                 qrText.empty() ? hintColor : Scalar(0, 255, 0), 2, LINE_AA);
+        if (detected && side > 0)
+        {
+            /* 第二行直接显示码有多大。经验值：码的边长低于约 150 像素时，
+               40 多个模块的码每个模块不到 4 像素，基本解不出来 */
+            char line[160];
+            snprintf(line, sizeof(line), "QR size %.0f px  %s", side,
+                     side < 150 ? "(too small: print bigger / move closer)" : "");
+            putText(frame, line, Point(20, 85), FONT_HERSHEY_SIMPLEX, 0.8,
+                    side < 150 ? Scalar(0, 100, 255) : Scalar(0, 255, 255), 2, LINE_AA);
+        }
+        touchProgress("显示");
         imshow("Camera (ESC to quit, s to save frame)", frame);
 
-        if (!qrText.empty()) { cout << "二维码内容: " << qrText << "\n"; break; }
+        if (!qrText.empty())
+        {
+            cout << "二维码内容: " << qrText << "\n";
+            cout << format("[二维码] 从开始到解出用时 %.2f 秒，共 %ld 帧",
+                           (nowMs() - tStart) / 1000.0, frameNo) << endl;
+            saveImage(frame, "qr_ok", "二维码识别完成帧");
+            g_qrNote = "已解出二维码";
+            break;
+        }
         int key = waitKey(20);
-        if (key == 27) { cout << "手动退出，未识别到二维码\n"; destroyAllWindows(); return false; }
+        if (key == 27)
+        {
+            cout << "手动退出，未识别到二维码\n";
+            saveImage(lastFrame, "qr_fail", "二维码阶段手动退出时的画面（无框无字，可离线测试）");
+            /* 再存一张"解码器眼里的码"：拉正放大 4 倍。解不出来时看这张图最直接 */
+            if (!cands.empty())
+            {
+                vector<Point2f> q;
+                orderQuad(cands.front().quad, q);
+                saveImage(warpQuadTo(cands.front().gray, q, cvRound(quadSide(q) * 4)),
+                          "qr_rect", "解出失败：拉正放大后的码（离线分析用）");
+            }
+            else
+                cout << "[存图] 这段时间没有一帧框到二维码，没有可存的拉正图\n";
+            g_qrNote = "手动按 ESC 退出，未解出二维码";
+            destroyAllWindows();
+            return false;
+        }
         if (key == 's') {                               // 保存当前帧用于离线调试
-            imwrite("last_frame.png", frame);
-            cout << "当前帧已保存为 last_frame.png（可用 ./build/path_planner last_frame.png 测试）\n";
+            imwrite("last_frame.png", lastFrame);
+            cout << "当前帧已保存为 last_frame.png（不带框和字，可用  程序名 last_frame.png  离线测试）\n";
         }
     }
     destroyAllWindows();
     return !qrText.empty();
 }
 
+/* 离线测试：程序名后面跟一张图片路径（例如 result/qr_fail_xxx.png），
+   不开摄像头、不动串口，只在这张图上跑一遍"定位 + 解码"。
+   用来不占现场、反复调解码参数：解不出时会把拉正放大后的码存成 result/qr_offline_rect.png */
+static int qrOfflineTest(const string& path)
+{
+    Mat src = imread(path);
+    if (src.empty())
+    {
+        cerr << "[离线] 读不到图片: " << path << endl;
+        return 4;
+    }
+    Mat gray;
+    cvtColor(src, gray, COLOR_BGR2GRAY);
+
+    QRCodeDetector qr;
+    QrTrack tr;
+    vector<Point2f> pts, quad;
+    int mode = 0;
+    bool ok = detectQRFast(qr, gray, tr, pts, mode);
+    if (!ok) ok = qr.detect(gray, pts) && pts.size() == 4;
+    if (!ok)
+    {
+        cerr << "[离线] 这张图上没找到二维码角点" << endl;
+        return 5;
+    }
+    orderQuad(pts, quad);
+    const float side = quadSide(quad);
+    cout << "[离线] 找到二维码，边长约 " << (int)side << " 像素"
+         << (side < 150 ? "（偏小，通常解不出）" : "") << endl;
+
+    polylines(src, toDrawPts(quad), true, Scalar(0, 255, 255), 2);
+    saveImage(src, "qr_offline_box", "离线测试：定位框");
+    saveImage(warpQuadTo(gray, quad, cvRound(side * 4)),
+              "qr_offline_rect", "离线测试：拉正放大后的码");
+
+    const int64_t t0 = nowMs();
+    const string data = decodeFrameSmart(gray, qr, &quad);
+    cout << "[离线] 解码耗时 " << (nowMs() - t0) << " ms" << endl;
+    if (data.empty())
+    {
+        cout << "[离线] 解码失败" << endl;
+        return 6;
+    }
+    cout << "[离线] 解码成功，内容:\n" << data << "\n";
+    return 0;
+}
 /* ============================ 运动控制 ============================ */
 static void sendCmd(SimpleSerial& s, const char* cmd, const char* desc)
 {
@@ -1065,12 +1690,27 @@ static void turnFor(SimpleSerial& s, const char* dir, int ms, const char* desc)
 }
 
 /* ============================ 主流程 ============================ */
-int main(int argc, char** argv)
+static int runFlow(int argc, char** argv)
 {
     string motorDev = "/dev/ttyUSB0";
     for (int i = 1; i < argc; ++i)
     {
         string a = argv[i];
+        /* 参数是图片：进入离线测试，不开摄像头、不动串口 */
+        string low = a;
+        transform(low.begin(), low.end(), low.begin(),
+                  [](unsigned char c) { return (char)tolower(c); });
+        auto endsWith = [&](const char* e) {
+            const size_t n = strlen(e);
+            return low.size() > n && low.compare(low.size() - n, n, e) == 0;
+        };
+        if (endsWith(".png") || endsWith(".jpg") || endsWith(".jpeg") || endsWith(".bmp"))
+        {
+            ensureResultDir();
+            const int rc = qrOfflineTest(a);
+            printSaved("离线测试结束（没有开摄像头，也没有下发电机指令）");
+            return rc;
+        }
         if (!a.empty() && a[0] == '/') motorDev = a;
     }
 
@@ -1079,6 +1719,7 @@ int main(int argc, char** argv)
     cout << "==================================================" << endl;
     cout << " 自动迫击炮全流程" << endl;
     cout << "==================================================" << endl;
+    cout << "[信息] 存图目录: " << resultDirAbs() << endl;
 
     /* ---- 串口 ---- */
     SimpleSerial motor;
@@ -1089,11 +1730,16 @@ int main(int argc, char** argv)
 
     /* ---- 摄像头 ---- */
     VideoCapture cap = openCamera();
-    if (!cap.isOpened()) return -1;
+    if (!cap.isOpened())
+    {
+        cerr << "[错误] 摄像头打不开，流程没有开始" << endl;
+        printSaved("摄像头打不开，流程未开始");
+        return -1;
+    }
     cap.set(CAP_PROP_FPS, TARGET_FPS);
 
-    /* ================= ① 向右转 1 秒 ================= */
-    cout << "\n--- ① 向右转 1 秒 ---" << endl;
+    /* ================= ① 先向右转 ================= */
+    cout << "\n--- ① 先向右转 ---" << endl;
     turnFor(motor, CMD_RIGHT, TURN_TO_RIGHT_MS, "向右转");
 
     /* ================= ② 识别 left / right ================= */
@@ -1102,8 +1748,10 @@ int main(int argc, char** argv)
     Mat detectFrame;
     if (!detectDirection(cap, direction, detectFrame))
     {
-        cerr << "[提示] 手动退出（ESC），未得到 left/right，流程终止" << endl;
+        cerr << "[提示] 手动退出（ESC），未得到 left/right，流程终止（退出码 2）" << endl;
         cap.release();
+        destroyAllWindows();
+        printSaved("图案识别阶段手动退出，流程未走完");
         return 2;
     }
     cout << "[结果] 识别方向 = " << direction << endl;
@@ -1114,7 +1762,7 @@ int main(int argc, char** argv)
     cout << "\n--- ③ 按识别结果转向 ---" << endl;
     const int aimMs = isLeft ? TURN_LEFT_LONG_MS : TURN_LEFT_SHORT_MS;
     turnFor(motor, CMD_LEFT, aimMs,
-            isLeft ? "识别 left，向左转 1.5 秒" : "识别 right，向左转 0.5 秒");
+            isLeft ? "识别 left，向左转（长）" : "识别 right，向左转（短）");
 
     /* ============ ④ 同时开始供弹与发射，持续 20 秒 ============ */
     cout << "\n--- ④ 供弹 + 发射，持续 " << FIRE_DURATION_MS / 1000 << " 秒 ---" << endl;
@@ -1138,20 +1786,32 @@ int main(int argc, char** argv)
     cout << "\n--- ⑤ 发射后复位转向 ---" << endl;
     const int backMs = isLeft ? TURN_LEFT_SHORT_MS : TURN_LEFT_LONG_MS;
     turnFor(motor, CMD_LEFT, backMs,
-            isLeft ? "识别 left，向左转 0.5 秒" : "识别 right，向左转 1.5 秒");
+            isLeft ? "识别 left，向左转（短）" : "识别 right，向左转（长）");
 
     /* ================= ⑥ 扫描二维码 + A* ================= */
     cout << "\n--- ⑥ 扫描二维码 ---" << endl;
     string qrText;
-    qrStage(cap, qrText);
+    const bool qrOk = qrStage(cap, qrText);
+    if (!qrOk)
+        cout << "[提示] 二维码阶段没有解出内容：跳过 A*，本次不会生成路径图" << endl;
 
     cout << "\n===== 二维码文本 =====\n" << qrText << "\n======================\n";
 
     // ---- 解析 -> A* -> 绘图 ----
     GridMap map;
-    if (!parseQRString(qrText, map))
+    if (!qrOk)
     {
-        cerr << "二维码文本解析失败\n";
+        /* 上面已经提示过，这里什么都不做 */
+    }
+    else if (!parseQRString(qrText, map))
+    {
+        /* 解析失败：把原始文本存进 result，方便对照格式排查 */
+        string txt = resultPath("qr_text");
+        txt = txt.substr(0, txt.size() - 4) + ".txt";
+        FILE* fp = fopen(txt.c_str(), "w");
+        if (fp) { fputs(qrText.c_str(), fp); fclose(fp); }
+        cerr << "[错误] 二维码解出了，但文本解析失败（不是 地图格式），本次不生成路径图\n";
+        cerr << "       原始文本已存到: " << resultDirAbs() << "/" << txt.substr(7) << endl;
     }
     else
     {
@@ -1178,19 +1838,40 @@ int main(int argc, char** argv)
         waitKey(RESULT_SHOW_MS);               // 原版是 waitKey(0)，这里不等按键
     }
 
-
-    /* ================= ⑦ 向右转 1 秒后停止 ================= */
-    cout << "\n--- ⑦ 向右转 1 秒 ---" << endl;
+    /* ================= ⑦ 扫完码向右转后停止 ================= */
+    cout << "\n--- ⑦ 向右转 ---" << endl;
     turnFor(motor, CMD_RIGHT, TURN_AFTER_QR_MS, "向右转");
 
     /* ================= 结束 ================= */
     cout << "\n==================================================" << endl;
     cout << " 流程结束" << endl;
     cout << "   识别方向 : " << direction << endl;
-    cout << "   存图目录 : result/" << endl;
+    printSaved(qrOk ? "" : "二维码未解出，流程按\"未识别\"走完");
     cout << "==================================================" << endl;
 
     cap.release();
     destroyAllWindows();
-    return 0;
+    return qrOk ? 0 : 3;
+}
+
+/* 整个流程包一层异常捕获：OpenCV 抛异常时不会一声不响地闪退，
+   而是打印出是哪一步出的错 */
+int main(int argc, char** argv)
+{
+    try
+    {
+        return runFlow(argc, argv);
+    }
+    catch (const cv::Exception& e)
+    {
+        cerr << "[异常] OpenCV 出错: " << e.what() << endl;
+        printSaved("OpenCV 抛出异常，程序在异常处终止（见上方 [异常] 行）");
+        return 10;
+    }
+    catch (const std::exception& e)
+    {
+        cerr << "[异常] " << e.what() << endl;
+        printSaved("程序抛出异常，流程在异常处终止（见上方 [异常] 行）");
+        return 11;
+    }
 }
